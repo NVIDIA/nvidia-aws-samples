@@ -1,0 +1,237 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Plain vLLM, disaggregated: 2 prefill + 2 decode workers, each on 2 GPUs (TP=2), KV cache moved over EFA with NIXL (LIBFABRIC)
+# and GPUDirect RDMA, and a vLLM Router in PD mode that runs each request as prefill-then-decode. Same hardware, image, placement
+# and KV-transfer config as the Dynamo graph (../dynamo/disagg.yaml); only the serving layer differs.
+# Prefill workers run on one node and decode workers on the other (pod affinity within a role, anti-affinity across roles), so every KV transfer crosses EFA.
+#
+# Uses every GPU and EFA device: delete workers.yaml and any router first. Router resource names match router-rr.yaml and router-cache.yaml.
+# Prereqs: as workers.yaml, plus the EFA device plugin (see the README).
+# Deploy (from this sample's folder):  kubectl apply -n $NS -f manifests/vllm/disagg.yaml
+# URL: http://vllm-router-qwen3-235b.<namespace>.svc:8000       Delete: kubectl delete -n $NS -f vllm/disagg.yaml
+# The NIXL side channel uses the pod IP (VLLM_NIXL_SIDE_CHANNEL_HOST) so the decode pods can reach the prefill pods across nodes.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-qwen3-235b-prefill
+  labels: {app: vllm-qwen3-235b}
+spec:
+  strategy: {type: Recreate}                       # workers use every GPU: a rolling update would leave the new pods Pending
+  replicas: 2
+  selector:
+    matchLabels: {app: vllm-qwen3-235b, role: prefill}
+  template:
+    metadata:
+      labels: {app: vllm-qwen3-235b, role: prefill}
+    spec:
+      securityContext: {fsGroup: 1000}
+      nodeSelector: {workload: inference-gpu}
+      affinity:                                      # one node per role (prefill node, decode node): KV moves over EFA
+        podAffinity:                                 # both prefill workers on one node
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector: {matchLabels: {app: vllm-qwen3-235b, role: prefill}}
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector: {matchLabels: {app: vllm-qwen3-235b, role: decode}}
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: vllm
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2-efa      # EFA installer + libfabric + aws-ofi-nccl preinstalled
+          workingDir: /workspace
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              exec python3 -m vllm.entrypoints.openai.api_server \
+                --model nvidia/Qwen3-235B-A22B-NVFP4 --tensor-parallel-size 2 --host 0.0.0.0 --port 8000 \
+                --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
+          env:
+            - {name: HF_HOME, value: /home/dynamo/.cache/huggingface}
+            - {name: HF_HUB_OFFLINE, value: "1"}
+            - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - {name: VLLM_NIXL_SIDE_CHANNEL_PORT, value: "5600"}
+            - {name: FI_PROVIDER, value: efa}
+            - {name: FI_EFA_USE_DEVICE_RDMA, value: "1"}
+            - {name: FI_EFA_ENABLE_SHM_TRANSFER, value: "0"}
+            - {name: FI_EFA_ENABLE_SHM, value: "0"}
+            - {name: FI_EFA_FORK_SAFE, value: "0"}
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "1"}               # needs hugepages-2Mi below
+            - {name: FI_EFA_MR_MAX_CACHED_COUNT, value: "524288"}
+            - {name: FI_EFA_MR_MAX_CACHED_SIZE, value: "0"}
+            - {name: FI_LOG_LEVEL, value: warn}
+          ports: [{name: http, containerPort: 8000}]
+          resources:
+            requests: {nvidia.com/gpu: "2", vpc.amazonaws.com/efa: "1", hugepages-2Mi: 5120Mi, memory: 96Gi, cpu: "16"}
+            limits:   {nvidia.com/gpu: "2", vpc.amazonaws.com/efa: "1", hugepages-2Mi: 5120Mi, memory: 96Gi}
+          securityContext:
+            # not privileged: a privileged container sees every GPU on the node, so two workers on one node both use GPUs 0-1
+            capabilities: {add: [IPC_LOCK]}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 180                         # up to 30 min: ~6 min weight load from EFS + compile
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+          volumeMounts:
+            - {name: model-cache, mountPath: /home/dynamo/.cache/huggingface}
+            - {name: vllm-cache, mountPath: /home/dynamo/.cache/vllm}   # torch.compile cache: local, not the shared EFS PVC
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim: {claimName: model-cache}
+        - name: vllm-cache               # several workers compiling at once into one EFS directory fail with "Stale file handle"
+          emptyDir: {}
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 16Gi}   # NCCL between the 2 GPUs of a worker
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-qwen3-235b-decode
+  labels: {app: vllm-qwen3-235b}
+spec:
+  strategy: {type: Recreate}                       # workers use every GPU: a rolling update would leave the new pods Pending
+  replicas: 2
+  selector:
+    matchLabels: {app: vllm-qwen3-235b, role: decode}
+  template:
+    metadata:
+      labels: {app: vllm-qwen3-235b, role: decode}
+    spec:
+      securityContext: {fsGroup: 1000}
+      nodeSelector: {workload: inference-gpu}
+      affinity:                                      # one node per role (prefill node, decode node): KV moves over EFA
+        podAffinity:                                 # both decode workers on one node
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector: {matchLabels: {app: vllm-qwen3-235b, role: decode}}
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector: {matchLabels: {app: vllm-qwen3-235b, role: prefill}}
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: vllm
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2-efa
+          workingDir: /workspace
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              exec python3 -m vllm.entrypoints.openai.api_server \
+                --model nvidia/Qwen3-235B-A22B-NVFP4 --tensor-parallel-size 2 --host 0.0.0.0 --port 8000 \
+                --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
+          env:
+            - {name: HF_HOME, value: /home/dynamo/.cache/huggingface}
+            - {name: HF_HUB_OFFLINE, value: "1"}
+            - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - {name: VLLM_NIXL_SIDE_CHANNEL_PORT, value: "5600"}
+            - {name: FI_PROVIDER, value: efa}
+            - {name: FI_EFA_USE_DEVICE_RDMA, value: "1"}
+            - {name: FI_EFA_ENABLE_SHM_TRANSFER, value: "0"}
+            - {name: FI_EFA_ENABLE_SHM, value: "0"}
+            - {name: FI_EFA_FORK_SAFE, value: "0"}
+            - {name: FI_EFA_USE_HUGE_PAGE, value: "1"}               # needs hugepages-2Mi below
+            - {name: FI_EFA_MR_MAX_CACHED_COUNT, value: "524288"}
+            - {name: FI_EFA_MR_MAX_CACHED_SIZE, value: "0"}
+            - {name: FI_LOG_LEVEL, value: warn}
+          ports: [{name: http, containerPort: 8000}]
+          resources:
+            requests: {nvidia.com/gpu: "2", vpc.amazonaws.com/efa: "1", hugepages-2Mi: 5120Mi, memory: 96Gi, cpu: "16"}
+            limits:   {nvidia.com/gpu: "2", vpc.amazonaws.com/efa: "1", hugepages-2Mi: 5120Mi, memory: 96Gi}
+          securityContext:
+            # not privileged: a privileged container sees every GPU on the node, so two workers on one node both use GPUs 0-1
+            capabilities: {add: [IPC_LOCK]}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 180                         # up to 30 min: ~6 min weight load from EFS + compile
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+          volumeMounts:
+            - {name: model-cache, mountPath: /home/dynamo/.cache/huggingface}
+            - {name: vllm-cache, mountPath: /home/dynamo/.cache/vllm}   # torch.compile cache: local, not the shared EFS PVC
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim: {claimName: model-cache}
+        - name: vllm-cache               # several workers compiling at once into one EFS directory fail with "Stale file handle"
+          emptyDir: {}
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 16Gi}   # NCCL between the 2 GPUs of a worker
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vllm-router
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vllm-router-pod-watcher
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vllm-router-pod-watcher
+subjects: [{kind: ServiceAccount, name: vllm-router}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: vllm-router-pod-watcher}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-router-qwen3-235b
+  labels: {app: vllm-router-qwen3-235b}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}                       # the system node is small: no second router pod during an update
+  selector:
+    matchLabels: {app: vllm-router-qwen3-235b}
+  template:
+    metadata:
+      labels: {app: vllm-router-qwen3-235b}
+    spec:
+      serviceAccountName: vllm-router
+      nodeSelector: {workload: system}
+      containers:
+        - name: router
+          image: public.ecr.aws/docker/library/python:3.11-slim
+          env:
+            - name: POD_NAMESPACE                          # the router watches pods in its own namespace only (Role is namespaced)
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              pip install -q --no-cache-dir vllm-router==0.1.17 && \
+              exec vllm-router --host 0.0.0.0 --port 8000 \
+                --vllm-pd-disaggregation --kv-connector nixl \
+                --policy round_robin \
+                --service-discovery --service-discovery-port 8000 --service-discovery-namespace "$POD_NAMESPACE" \
+                --prefill-selector app=vllm-qwen3-235b role=prefill \
+                --decode-selector app=vllm-qwen3-235b role=decode
+          ports: [{name: http, containerPort: 8000}]
+          resources:
+            requests: {cpu: "1", memory: 2Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-router-qwen3-235b
+spec:
+  selector: {app: vllm-router-qwen3-235b}
+  ports: [{name: http, port: 8000, targetPort: http}]

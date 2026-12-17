@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Downloads the model to the shared EFS `model-cache` PVC BEFORE the graph is deployed, so workers
+# read weights from EFS instead of each pulling its own copy.
+# About 134 GB: expect 15-30 min.
+# No token needed for this ungated model; if you later use a gated model, create `hf-token-secret`
+# (optional below, so the Job runs without it).
+# Apply (from this sample's folder):  kubectl apply -n $NS -f manifests/model-download.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: model-download-qwen3-235b-a22b-nvfp4   # one Job per model
+spec:
+  backoffLimit: 3
+  completions: 1
+  parallelism: 1
+  template:
+    metadata:
+      labels:
+        app: model-download
+        model: qwen3-235b-a22b-nvfp4
+    spec:
+      restartPolicy: Never
+      # No toleration on purpose: runs on the untainted CPU node, not on a GPU node.
+      containers:
+        - name: model-download
+          image: public.ecr.aws/docker/library/python:3.10-slim   # Docker Hub official image mirror (no pull-rate limits)
+          command: ["sh", "-c"]
+          envFrom:
+            - secretRef:
+                name: hf-token-secret
+                optional: true
+          env:
+            - name: MODEL_NAME
+              value: "nvidia/Qwen3-235B-A22B-NVFP4"
+            - name: HF_HOME
+              value: /model-store
+            - name: HF_HUB_ENABLE_HF_TRANSFER
+              value: "1"
+          args:
+            - |
+              set -eux
+              pip install --no-cache-dir huggingface_hub hf_transfer
+              hf download "$MODEL_NAME"
+              echo "--- cached model (size follows the symlinks into the shared blobs dir):"
+              du -shL /model-store/hub/models--*
+          resources:
+            requests:
+              memory: 8Gi      # without a memory request the pod can be OOMKilled on larger models
+              cpu: "2"
+          volumeMounts:
+            - name: model-cache
+              mountPath: /model-store
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: model-cache

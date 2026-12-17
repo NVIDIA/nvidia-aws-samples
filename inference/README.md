@@ -29,3 +29,4 @@ Self-managed GPU-accelerated model serving on [Amazon Elastic Kubernetes Service
 - [`eks/nvidia-svd-on-aws/`](eks/nvidia-svd-on-aws/) — Deploy the NVIDIA Maxine Synthetic Video Detector (SVD) NIM on EKS Auto Mode over gRPC, built on top of the [`terraform-aws-nim/`](terraform-aws-nim/) example.
 - [`eks/nemotron-3-nano-single-node-deployment/`](eks/nemotron-3-nano-single-node-deployment/) — Deploy Nemotron 3 Nano on a single GPU node with vLLM.
 - [`eks/nemotron-3-super-multi-node-efa-deployment/`](eks/nemotron-3-super-multi-node-efa-deployment/) — Deploy Nemotron 3 Super across multiple nodes with EFA, using LeaderWorkerSet + Ray.
+- [`eks/qwen3-235b-dynamo-kv-routing/`](eks/qwen3-235b-dynamo-kv-routing/) — Serve Qwen3-235B (NVFP4) on 2 x g7e.24xlarge with NVIDIA Dynamo and plain vLLM, and measure Dynamo's KV-aware routing on requests that share long prefixes.

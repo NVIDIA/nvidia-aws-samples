@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# vLLM Router in front of the workers.yaml workers, policy round_robin: every request goes to the next worker in turn.
+# Equivalent of Dynamo's default frontend routing (../dynamo/agg.yaml) but with a real request-level router.
+# The workers are NOT redeployed: apply this on top of workers.yaml and send traffic to the router Service instead of the
+# worker Service. To switch policy, apply router-cache.yaml (same resource names; the router restarts).
+#
+# Router: https://github.com/vllm-project/router (PyPI: vllm-router). It finds workers by watching pods with the labels below.
+# Deploy (from this sample's folder):  kubectl apply -n $NS -f manifests/vllm/router-rr.yaml
+# URL: http://vllm-router-qwen3-235b.<namespace>.svc:8000       Delete: kubectl delete -n $NS -f vllm/router-rr.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vllm-router
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vllm-router-pod-watcher
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]              # service discovery watches worker pods
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vllm-router-pod-watcher
+subjects: [{kind: ServiceAccount, name: vllm-router}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: vllm-router-pod-watcher}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-router-qwen3-235b
+  labels: {app: vllm-router-qwen3-235b}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}                       # the system node is small: no second router pod during an update
+  selector:
+    matchLabels: {app: vllm-router-qwen3-235b}
+  template:
+    metadata:
+      labels: {app: vllm-router-qwen3-235b}
+    spec:
+      serviceAccountName: vllm-router
+      nodeSelector: {workload: system}                 # CPU only
+      containers:
+        - name: router
+          image: public.ecr.aws/docker/library/python:3.11-slim   # no pull-rate limits; the router is installed from PyPI at start
+          env:
+            - name: POD_NAMESPACE                          # the router watches pods in its own namespace only (Role is namespaced)
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              pip install -q --no-cache-dir vllm-router==0.1.17 && \
+              exec vllm-router --host 0.0.0.0 --port 8000 \
+                --policy round_robin \
+                --service-discovery --selector app=vllm-qwen3-235b role=agg --service-discovery-port 8000 --service-discovery-namespace "$POD_NAMESPACE"
+          ports: [{name: http, containerPort: 8000}]
+          resources:
+            requests: {cpu: "1", memory: 2Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-router-qwen3-235b
+spec:
+  selector: {app: vllm-router-qwen3-235b}
+  ports: [{name: http, port: 8000, targetPort: http}]

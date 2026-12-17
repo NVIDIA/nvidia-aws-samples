@@ -1,0 +1,181 @@
+# Qwen3-235B on Amazon EKS: NVIDIA Dynamo KV-aware routing vs vLLM
+
+Serves [nvidia/Qwen3-235B-A22B-NVFP4](https://huggingface.co/nvidia/Qwen3-235B-A22B-NVFP4) on Amazon EKS with [NVIDIA Dynamo](https://github.com/ai-dynamo/dynamo) and with plain vLLM on the same engine, and measures what Dynamo's KV-aware routing adds on requests that share long prefixes.
+
+The model is a mixture of experts (235B total, 22B active parameters per token) quantized by NVIDIA to NVFP4: ungated, ~125 GiB of weights. It runs on 2 x `g7e.24xlarge`, each with 4 NVIDIA RTX PRO 6000 Blackwell Server Edition GPUs (96 GB) and 2 EFA devices, 8 GPUs in total. Each vLLM worker uses 2 GPUs (TP=2), so every setting has 4 workers.
+
+## Results: requests that share long prefixes
+AIPerf 0.13.0 from an in-cluster runner pod, 3 runs per setting, mean values, zero request errors. Same engine everywhere: `nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2` (vLLM 0.31.0). Changes vs vLLM are shown only where the 95% confidence intervals do not overlap.
+
+Workload (`load-test/long-prefix.yaml`): 128 shared 8192-token prefixes; each request = one of them chosen at random + a unique 256-token question, 128-token answer, concurrency 32. Many requests reusing a few long contexts is common in coding assistants, RAG and agents; this is a synthetic single-turn version of it.
+
+The prefixes total ~1.05M tokens: more than one worker's KV cache (~466k tokens), less than all four (~1.86M). Round robin sends every prefix to every worker, so each worker keeps evicting prefixes it needs again and recomputes them. The KV router sends each prefix to the worker that already caches it, so it is computed once and reused.
+
+| Metric | vLLM | Dynamo, round robin | Dynamo, KV router |
+|---|---|---|---|
+| Req/s | 4.01 | 4.15 | 9.08 (2.3x) |
+| TTFT p50 (ms) | 1,003 | 992 | 110 (-89%) |
+| TTFT p99 (ms) | 4,168 | 4,303 | 676 (-84%) |
+| ITL avg (ms) | 54.1 | 53.4 | 26.2 (-52%) |
+
+![long-prefix: requests/s, TTFT p50 and inter-token latency per setting](figures/long-prefix-summary.png)
+
+- **2.3x the requests/s and 89% lower median TTFT:** most requests reuse a cached prefix instead of recomputing 8k tokens.
+- **Faster streaming too:** fewer long recomputations interrupt the requests that are decoding, so inter-token latency drops by about half.
+- **Without the KV router, Dynamo and vLLM perform the same:** the gain comes from the routing, not the serving layer.
+
+## What is in this folder
+```
+cluster/        scripts: probe-capacity.sh, create-cluster.sh, nodegroup.sh, cpu-nodegroup.sh, efs.sh, teardown.sh
+manifests/      model-cache-pvcs.yaml, model-download.yaml, dynamo-platform-values.yaml
+  dynamo/       DynamoGraphDeployments: agg.yaml, agg-kv.yaml, disagg.yaml, disagg-3p1d.yaml
+  vllm/         plain vLLM: workers.yaml + router-rr.yaml / router-cache.yaml, disagg.yaml
+load-test/      long-prefix.yaml (AIPerf config), aiperf-runner.yaml, results-pvc.yaml, runner-shell.sh, summary.py, make_figures.py
+results/        AIPerf aggregates behind the table above
+figures/        the chart above
+```
+
+## Settings
+Every setting uses all 8 GPUs: deploy one at a time. The label is what `load-test/runner-shell.sh` detects and names the results folder after. The results above use the first, fourth and fifth rows.
+
+| Label | Setting | Files |
+|---|---|---|
+| `qwen3-235b-vllm-4x-rr` | vLLM: 4 workers behind the [vLLM Router](https://github.com/vllm-project/router), round robin | `manifests/vllm/workers.yaml` + `manifests/vllm/router-rr.yaml` |
+| `qwen3-235b-vllm-4x-cache` | vLLM: 4 workers, vLLM Router cache-aware policy | `manifests/vllm/workers.yaml` + `manifests/vllm/router-cache.yaml` |
+| `qwen3-235b-vllm-2p2d-rr` | vLLM: 2 prefill + 2 decode workers, KV moved over EFA with NIXL | `manifests/vllm/disagg.yaml` |
+| `qwen3-235b-agg-4x-rr` | Dynamo: 4 workers, round robin | `manifests/dynamo/agg.yaml` |
+| `qwen3-235b-agg-4x-kv` | Dynamo: 4 workers, KV router | `manifests/dynamo/agg-kv.yaml` |
+| `qwen3-235b-disagg-2p2d-kv` | Dynamo: 2 prefill + 2 decode workers, KV moved over EFA with GPUDirect RDMA | `manifests/dynamo/disagg.yaml` |
+| `qwen3-235b-disagg-3p1d-kv` | Dynamo: 3 prefill + 1 decode workers | `manifests/dynamo/disagg-3p1d.yaml` |
+
+The vLLM workers use the same image, engine flags, resources and weights as the Dynamo workers, so only the serving layer differs. A request-level router sits in front of both (Dynamo's frontend, the vLLM Router); a plain Kubernetes Service would balance TCP connections, not requests.
+
+## Prerequisites
+- Tools: AWS CLI v2, `eksctl`, `kubectl`, `helm`, `jq`, and `python3` (3.10+) for the results scripts.
+- AWS credentials that can create EKS, EC2, IAM, EFS and CloudFormation resources.
+- EC2 On-Demand quota for the G and VT instance family of at least 192 vCPUs (2 x `g7e.24xlarge`) in the target region.
+- Outbound internet from the cluster: images from `nvcr.io` and `public.ecr.aws`, weights from Hugging Face, the vLLM Router and AIPerf from PyPI.
+
+All commands run from this folder. Set the environment once:
+```
+export REGION=us-east-1              # any region that offers g7e.24xlarge
+export CLUSTER=inference-eks         # every script reads CLUSTER (default inference-eks)
+export NS=dynamo-system
+```
+
+## 1. Find capacity and create the cluster (~30 min)
+`g7e` capacity is scarce and changes hourly. Check which Availability Zone can launch 2 nodes at once (the script launches the instances, then terminates them):
+```
+REGION=$REGION ITYPE=g7e.24xlarge COUNT=2 ./cluster/probe-capacity.sh
+export AZ=<az that printed OK x2>
+```
+Create the control plane and VPC, the GPU node group (EKS NVIDIA AL2023 AMI, one EFA interface per network card, cluster placement group) and a CPU node group for system pods:
+```
+REGION=$REGION AZ=$AZ ./cluster/create-cluster.sh
+REGION=$REGION AZ=$AZ ITYPE=g7e.24xlarge COUNT=2 ./cluster/nodegroup.sh
+aws eks wait nodegroup-active --region $REGION --cluster-name $CLUSTER --nodegroup-name gpu-${AZ##*-}
+REGION=$REGION ./cluster/cpu-nodegroup.sh
+aws eks wait nodegroup-active --region $REGION --cluster-name $CLUSTER --nodegroup-name cpu-system
+kubectl get nodes -L workload,node.kubernetes.io/instance-type,topology.kubernetes.io/zone
+```
+GPU nodes are labeled `workload=inference-gpu` and tainted `nvidia.com/gpu=true:NoSchedule`; the CPU node is labeled `workload=system`. The GPU node group is created with the AWS CLI because `eksctl` does not pick the NVIDIA AMI for `g7e`. If capacity exists only outside a placement group, add `PLACEMENT=false`. If the node group fails with `InsufficientInstanceCapacity`, delete it, probe again and recreate it.
+
+## 2. GPU Operator, EFA device plugin and EFS (~10 min)
+```
+helm repo add nvidia https://helm.ngc.nvidia.com/nvidia
+helm repo add eks https://aws.github.io/eks-charts
+helm repo update
+helm install gpu-operator nvidia/gpu-operator -n gpu-operator --create-namespace \
+  --set driver.enabled=false --set toolkit.enabled=false --wait
+helm install aws-efa-k8s-device-plugin eks/aws-efa-k8s-device-plugin -n kube-system \
+  --set 'tolerations[0].key=nvidia.com/gpu' --set 'tolerations[0].operator=Exists' --set 'tolerations[0].effect=NoSchedule'
+REGION=$REGION ./cluster/efs.sh
+kubectl get nodes -l workload=inference-gpu -o custom-columns='NAME:.metadata.name,GPU:.status.allocatable.nvidia\.com/gpu,EFA:.status.allocatable.vpc\.amazonaws\.com/efa'
+```
+The AMI ships the driver and container toolkit, so the GPU Operator installs neither; repeat both `--set` flags on any `helm upgrade`. Expect `GPU: 4` and `EFA: 2` on each GPU node. `efs.sh` creates the EFS file system, its mount targets, the EFS CSI driver (Pod Identity) and the `efs-sc` StorageClass that holds the shared model weights.
+
+## 3. Download the weights and install the Dynamo platform (~30 min)
+```
+kubectl create namespace $NS
+kubectl apply -n $NS -f manifests/model-cache-pvcs.yaml
+kubectl apply -n $NS -f manifests/model-download.yaml
+kubectl wait -n $NS --for=condition=complete --timeout=60m -f manifests/model-download.yaml
+```
+The weights land once in a Hugging Face cache on EFS; every worker mounts it with `HF_HUB_OFFLINE=1`, so no worker downloads anything.
+```
+helm fetch https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-1.6.2.tgz
+helm install dynamo-platform dynamo-platform-1.6.2.tgz -n $NS -f manifests/dynamo-platform-values.yaml
+kubectl get pods -n $NS -o wide       # operator Running on the CPU node
+```
+The plain vLLM settings need no install.
+
+## 4. Deploy a setting
+Dynamo, for example the KV router:
+```
+kubectl apply -n $NS -f manifests/dynamo/agg-kv.yaml
+kubectl get pods -n $NS -o wide -w    # frontend on the CPU node, 4 workers on the GPU nodes
+```
+vLLM, for example round robin:
+```
+kubectl apply -n $NS -f manifests/vllm/workers.yaml
+kubectl apply -n $NS -f manifests/vllm/router-rr.yaml
+```
+Workers take about 10 min to become ready (weights from EFS, then compilation and CUDA graph capture). Check that the model is served and answers:
+```
+SVC=$(kubectl get svc -n $NS -o name | grep -E 'frontend$|vllm-router-' | head -1)
+kubectl port-forward -n $NS $SVC 8000:8000 &
+curl -s localhost:8000/v1/models | jq -r '.data[].id'      # nvidia/Qwen3-235B-A22B-NVFP4 (empty until the workers register)
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"nvidia/Qwen3-235B-A22B-NVFP4","messages":[{"role":"user","content":"Say hello in five words."}],"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}}' | jq -r '.choices[0].message.content'
+kill %1
+```
+To switch settings, delete the current one first (`kubectl delete -n $NS -f <file>` for each file applied): every setting holds all 8 GPUs, so a new one stays `Pending` until the old one is gone.
+
+For the disaggregated settings, confirm that KV moves over EFA: a prefill worker's log should contain `Backend LIBFABRIC was instantiated`. A wrong backend does not fail; it falls back to TCP and time to first token rises to many seconds.
+
+## 5. Run the load test
+A separate CPU node runs the load generator, so it never competes with the frontend or the router:
+```
+REGION=$REGION NG=loadgen ITYPE=c6i.2xlarge WORKLOAD=loadgen ./cluster/cpu-nodegroup.sh
+aws eks wait nodegroup-active --region $REGION --cluster-name $CLUSTER --nodegroup-name loadgen
+kubectl apply -n $NS -f load-test/results-pvc.yaml
+kubectl create configmap aiperf-configs -n $NS --from-file=load-test/long-prefix.yaml
+kubectl apply -n $NS -f load-test/aiperf-runner.yaml
+kubectl wait -n $NS --for=condition=Ready pod/aiperf-runner --timeout=600s
+```
+With one setting deployed and serving, open a shell in the runner pod. `runner-shell.sh` detects the setting and sets `INFERENCE_URL`, `MODEL_NAME` and `LABEL`:
+```
+./load-test/runner-shell.sh
+```
+Inside the pod (10–25 min per setting: 3 runs of 1,000 requests, each after a warmup):
+```
+aiperf profile --config /configs/long-prefix.yaml
+exit
+```
+Results land in `/results/$LABEL/long-prefix/` on the shared volume. Repeat steps 4 and 5 for each setting you want to compare, keeping the runner pod.
+
+`poolSize` in `long-prefix.yaml` is sized for this hardware. For other GPUs or worker counts, set it so the prefixes together exceed one worker's KV cache but fit in all workers' caches together (vLLM logs `GPU KV cache size: N tokens` at startup).
+
+## 6. Compare the settings
+Copy the aggregates out (this overwrites the files in `results/` for the labels you ran) and print the table:
+```
+kubectl exec -n $NS aiperf-runner -- bash -c 'cd /results && find . -path "*/long-prefix/aggregate/*" -name profile_export_aiperf_aggregate.json | tar czf /tmp/agg.tgz -T -'
+kubectl cp -n $NS aiperf-runner:/tmp/agg.tgz ./agg.tgz && tar xzf agg.tgz -C results && rm agg.tgz
+python3 load-test/summary.py long-prefix qwen3-235b-vllm-4x-rr qwen3-235b-agg-4x-rr qwen3-235b-agg-4x-kv
+```
+Each cell is the mean of the 3 runs; the change vs the first setting is shown only where the 95% confidence intervals do not overlap. To redraw the chart, install matplotlib (in a virtualenv) and run `python3 load-test/make_figures.py`.
+
+## Model and tuning notes
+- **KV router tuning:** the router scores each worker by uncached prompt blocks x prefill load scale + active decode blocks. With the default scale of 1, an 8k-token cache hit can lose to a small difference in decode load, so the router often picks an uncached worker. `agg-kv.yaml` sets `--router-prefill-load-scale 10`, which made cache hits win: 9.08 req/s, against 5.21 at the default. Dynamo 1.7 replaces this flag with `prefill_load_scale` in `--router-policy-config`.
+- **KV events:** the Dynamo workers publish KV cache events (`--kv-events-config`). Without them the router sees no cached blocks and routes on load alone.
+- **NVFP4 on RTX PRO 6000:** vLLM selects FlashInfer CUTLASS kernels for the NVFP4 linear and MoE layers and FlashInfer attention; no extra flags are needed. The checkpoint sets an FP8 KV cache.
+- **Memory per worker (TP=2):** ~62.6 GiB of weights per GPU and ~20.9 GiB of KV cache per GPU, which vLLM reports as ~466k tokens per worker.
+- **Shared memory and compile cache:** each worker mounts a memory-backed `/dev/shm` for NCCL between its 2 GPUs, and a local `emptyDir` compile cache; several workers compiling into one EFS directory fail with `Stale file handle`.
+- **Qwen3 thinking:** replies start with a `<think>` block; use a few hundred `max_tokens`, or disable thinking per request with `"chat_template_kwargs":{"enable_thinking":false}`.
+
+## Clean up
+Stop GPU billing between sessions by scaling the GPU node group to 0, or delete everything:
+```
+aws eks update-nodegroup-config --region $REGION --cluster-name $CLUSTER --nodegroup-name gpu-${AZ##*-} --scaling-config minSize=0,maxSize=2,desiredSize=0
+REGION=$REGION ./cluster/teardown.sh
+```
+`teardown.sh` deletes the node groups, launch templates, EFA security group, placement group, the EFS file system (including the cached weights), the cluster and the IAM roles it created.

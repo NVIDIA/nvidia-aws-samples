@@ -1,0 +1,153 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Disaggregated serving of nvidia/Qwen3-235B-A22B-NVFP4: 2 prefill + 2 decode vLLM workers, each on 2 GPUs (TP=2), KV-aware routing (workers publish KV cache events via --kv-events-config, off by default).
+# Prefill workers run on one node and decode workers on the other (pod affinity within a role, anti-affinity across roles; below), so every KV transfer
+# crosses the network: NIXL's LIBFABRIC backend over EFA, with GPUDirect RDMA (GPU memory registered directly with EFA).
+# Based on the Dynamo v1.6.2 docs: kubernetes/installation/rdma-setup/efa-on-aws.mdx
+#
+# Prereqs: platform installed, model-cache PVC bound, model-download Job completed (see the README).
+# Deploy (from this sample's folder):  kubectl apply -n $NS -f manifests/dynamo/disagg.yaml        Uses every GPU: delete the agg graph first.
+#
+# Sized for 2 nodes with 4 GPUs and 2 EFA devices each (g7e.24xlarge): each worker takes 2 GPUs and 1 EFA device.
+# Other prefill:decode ratios: change the replicas (and the anti-affinity, which assumes one role per node).
+# Instances without GPUDirect RDMA (e.g. g7e.8xlarge): add "kv_buffer_device":"cpu" to both --kv-transfer-config and raise memory.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: qwen3-235b-disagg
+spec:
+  env:                                  # prepended to every component
+    - name: HF_HOME
+      value: /home/dynamo/.cache/huggingface
+    - name: HF_HUB_OFFLINE              # weights are pre-downloaded to EFS; never hit the network
+      value: "1"
+  components:
+    - name: Frontend
+      type: frontend
+      replicas: 1
+      podTemplate:
+        spec:
+          nodeSelector:
+            workload: system             # no GPU needed: CPU node
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.6.2
+              workingDir: /workspace
+              command: ["/bin/bash", "-c"]
+              args: ["exec python3 -m dynamo.frontend --router-mode kv"]
+              resources:
+                requests: {cpu: "2", memory: 4Gi}
+                limits: {cpu: "4", memory: 8Gi}
+              volumeMounts:
+                - {name: model-cache, mountPath: /home/dynamo/.cache/huggingface}
+          volumes:
+            - name: model-cache
+              persistentVolumeClaim: {claimName: model-cache}
+
+    - name: prefill
+      type: prefill
+      replicas: 2
+      podTemplate:
+        spec:
+          nodeSelector:
+            workload: inference-gpu
+          tolerations:
+            - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+          affinity:                        # one node per role (prefill node, decode node): every KV transfer crosses EFA
+            podAffinity:                   # both prefill workers on one node
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      nvidia.com/dynamo-graph-deployment-name: qwen3-235b-disagg
+                      nvidia.com/dynamo-component-type: prefill
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      nvidia.com/dynamo-graph-deployment-name: qwen3-235b-disagg
+                      nvidia.com/dynamo-component-type: decode
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2-efa      # EFA installer + libfabric + aws-ofi-nccl preinstalled
+              workingDir: /workspace
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  exec python3 -m dynamo.vllm \
+                    --model nvidia/Qwen3-235B-A22B-NVFP4 --tensor-parallel-size 2 \
+                    --disaggregation-mode prefill \
+                    --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:20080"}' \
+                    --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
+              env: &efa-env
+                - {name: FI_PROVIDER, value: efa}
+                - {name: FI_EFA_USE_DEVICE_RDMA, value: "1"}
+                - {name: FI_EFA_ENABLE_SHM_TRANSFER, value: "0"}
+                - {name: FI_EFA_ENABLE_SHM, value: "0"}
+                - {name: FI_EFA_FORK_SAFE, value: "0"}
+                - {name: FI_EFA_USE_HUGE_PAGE, value: "1"}               # needs hugepages-2Mi below
+                - {name: FI_EFA_MR_MAX_CACHED_COUNT, value: "524288"}
+                - {name: FI_EFA_MR_MAX_CACHED_SIZE, value: "0"}
+                - {name: FI_LOG_LEVEL, value: warn}
+                # No NIXL Prometheus telemetry: with TP=2 both ranks in a pod bind the same port and the second fails at startup.
+              resources: &worker-resources
+                requests: {nvidia.com/gpu: "2", vpc.amazonaws.com/efa: "1", hugepages-2Mi: 5120Mi, memory: 96Gi, cpu: "16"}
+                limits:   {nvidia.com/gpu: "2", vpc.amazonaws.com/efa: "1", hugepages-2Mi: 5120Mi, memory: 96Gi}
+              securityContext: &efa-security
+                # not privileged: a privileged container sees every GPU on the node, so two workers on one node both use GPUs 0-1
+                capabilities:                # IPC_LOCK lets NIXL/libfabric pin memory for EFA
+                  add: [IPC_LOCK]
+              volumeMounts: &worker-mounts
+                - {name: model-cache, mountPath: /home/dynamo/.cache/huggingface}
+                - {name: shm, mountPath: /dev/shm}                 # NCCL between the 2 GPUs of a worker uses shared memory
+                - {name: vllm-cache, mountPath: /home/dynamo/.cache/vllm}  # torch.compile cache: local, not the shared EFS PVC
+          volumes: &worker-volumes
+            - name: model-cache
+              persistentVolumeClaim: {claimName: model-cache}
+            - name: shm
+              emptyDir: {medium: Memory, sizeLimit: 16Gi}
+            - name: vllm-cache           # several workers compiling at once into one EFS directory fail with "Stale file handle"
+              emptyDir: {}
+
+    - name: decode
+      type: decode
+      replicas: 2
+      podTemplate:
+        spec:
+          nodeSelector:
+            workload: inference-gpu
+          tolerations:
+            - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+          affinity:
+            podAffinity:                   # both decode workers on one node
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      nvidia.com/dynamo-graph-deployment-name: qwen3-235b-disagg
+                      nvidia.com/dynamo-component-type: decode
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      nvidia.com/dynamo-graph-deployment-name: qwen3-235b-disagg
+                      nvidia.com/dynamo-component-type: prefill
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2-efa
+              workingDir: /workspace
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  exec python3 -m dynamo.vllm \
+                    --model nvidia/Qwen3-235B-A22B-NVFP4 --tensor-parallel-size 2 \
+                    --disaggregation-mode decode \
+                    --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:20080"}' \
+                    --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
+              env: *efa-env
+              resources: *worker-resources
+              securityContext: *efa-security
+              volumeMounts: *worker-mounts
+          volumes: *worker-volumes
