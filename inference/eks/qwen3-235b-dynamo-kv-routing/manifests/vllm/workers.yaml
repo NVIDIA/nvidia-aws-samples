@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Plain vLLM workers for the router setups: 4 identical workers, each on 2 GPUs (TP=2) doing prefill + decode; 8 GPUs in total.
-# Send traffic through a router: apply router-rr.yaml or router-cache.yaml on top of this file. The Service at the
+# Send traffic through a router: apply router-rr.yaml on top of this file. The Service at the
 # end is only for direct access to the workers (debugging); load tests go through the router.
 #
 # Parity with the Dynamo aggregated graph (../dynamo/agg.yaml): same image (vllm-runtime:1.6.2 => same vLLM build), model and

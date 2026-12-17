@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Aggregated serving of nvidia/Qwen3-235B-A22B-NVFP4: each vLLM worker does prefill + decode on 2 GPUs (TP=2).
-# 4 workers x 2 GPUs = 8 GPUs: fills 2 nodes with 4 GPUs each (2 workers per node). KV-cache-aware routing: the frontend runs --router-mode kv and the workers publish KV cache events (--kv-events-config, off by default; without it the router sees no cached blocks and routes on load alone), and the router weights cache hits up (--router-prefill-load-scale, see the frontend args). Otherwise identical to agg.yaml.
+# 4 workers x 2 GPUs = 8 GPUs: fills 2 nodes with 4 GPUs each (2 workers per node).
+# KV-cache-aware routing: the frontend runs --router-mode kv and the workers publish KV cache events (--kv-events-config,
+# off by default; without it the router sees no cached blocks and routes on load alone). The router also weights cache
+# hits up (--router-prefill-load-scale, see the frontend args). Otherwise identical to agg.yaml.
 # Weights are ~134 GB in NVFP4, so 2 x 96 GB GPUs hold them with room for KV cache.
 #
 # Prereqs: platform installed, model-cache PVC bound, model-download Job completed (see the README).
@@ -32,8 +35,7 @@ spec:
               # KV-cache-aware routing. Worker cost = prefill load (prompt blocks not already cached there) x prefill-load-scale
               # + decode load (active KV blocks). At the default scale of 1, an 8k-token cache hit saves ~512 blocks, less than the
               # decode-load gap between busy workers, so the router often picks an uncached worker. Scale 10 makes cache hits win.
-              # Measured on long-prefix: 5.21 req/s at the default scale, 9.08 at 10. Deprecated in 1.6.2 (removed in 1.7): the
-              # replacement is prefill_load_scale in the default policy parameters of --router-policy-config.
+              # On long-prefix this raised throughput from about 5.2 to 9.1 req/s.
               args: ["exec python3 -m dynamo.frontend --router-mode kv --router-prefill-load-scale 10"]
               resources:
                 requests: {cpu: "2", memory: 4Gi}

@@ -11,7 +11,7 @@
 #   Dynamo (a DynamoGraphDeployment)   url: its frontend Service
 #                                      label: <dgd>-<shape>-<router>, e.g. qwen3-235b-agg-4x-rr, qwen3-235b-agg-4x-kv, qwen3-235b-disagg-2p2d-kv
 #   vLLM (manifests/vllm)              url: the vllm-router-<model> Service
-#                                      label: <model>-vllm-<shape>-<policy>, e.g. qwen3-235b-vllm-4x-rr, qwen3-235b-vllm-4x-cache, qwen3-235b-vllm-2p2d-rr
+#                                      label: <model>-vllm-<shape>-<policy>, e.g. qwen3-235b-vllm-4x-rr
 #   shape: <N>x for aggregated workers, <P>p<D>d for prefill/decode.
 #
 # Usage: ./runner-shell.sh [--print] [--label NAME] [--url URL]
@@ -54,7 +54,7 @@ else
     URL=http://$DGD-frontend.$NS.svc:8000
   elif [[ -n $ROUTERS || -n $WORKERS ]]; then
     reps() { kubectl get deploy "$1" -n "$NS" -o jsonpath='{.spec.replicas}'; }
-    [[ -n $ROUTERS ]] || { echo "vLLM workers are deployed without a router ($WORKERS); apply manifests/vllm/router-rr.yaml or router-cache.yaml, or use --url/--label" >&2; exit 1; }
+    [[ -n $ROUTERS ]] || { echo "vLLM workers are deployed without a router ($WORKERS); apply manifests/vllm/router-rr.yaml, or use --url/--label" >&2; exit 1; }
     [[ $ROUTERS != *$'\n'* ]] || { echo "several vLLM routers in $NS ($ROUTERS); delete the extra ones" >&2; exit 1; }
     MODEL=${ROUTERS#vllm-router-}
     ARGS=$(kubectl get deploy "$ROUTERS" -n "$NS" -o jsonpath='{.spec.template.spec.containers[0].args[0]}')

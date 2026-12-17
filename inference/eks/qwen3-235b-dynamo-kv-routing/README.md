@@ -1,6 +1,6 @@
 # Qwen3-235B on Amazon EKS: NVIDIA Dynamo KV-aware routing vs vLLM
 
-Serves [nvidia/Qwen3-235B-A22B-NVFP4](https://huggingface.co/nvidia/Qwen3-235B-A22B-NVFP4) on Amazon EKS with [NVIDIA Dynamo](https://github.com/ai-dynamo/dynamo) and with plain vLLM on the same engine, and measures what Dynamo's KV-aware routing adds on requests that share long prefixes.
+Serves [nvidia/Qwen3-235B-A22B-NVFP4](https://huggingface.co/nvidia/Qwen3-235B-A22B-NVFP4) on Amazon EKS with [NVIDIA Dynamo](https://github.com/ai-dynamo/dynamo) and with plain vLLM on the same engine, and measures what Dynamo's KV-aware routing adds on requests that share long prefixes. It doubles as a guide to deploying a large model on Dynamo: aggregated serving with round-robin or KV routing, and disaggregated prefill/decode with KV moved over EFA.
 
 The model is a mixture of experts (235B total, 22B active parameters per token) quantized by NVIDIA to NVFP4: ungated, ~125 GiB of weights. It runs on 2 x `g7e.24xlarge`, each with 4 NVIDIA RTX PRO 6000 Blackwell Server Edition GPUs (96 GB) and 2 EFA devices, 8 GPUs in total. Each vLLM worker uses 2 GPUs (TP=2), so every setting has 4 workers.
 
@@ -22,7 +22,7 @@ The prefixes total ~1.05M tokens: more than one worker's KV cache (~466k tokens)
 
 - **2.3x the requests/s and 89% lower median TTFT:** most requests reuse a cached prefix instead of recomputing 8k tokens.
 - **Faster streaming too:** fewer long recomputations interrupt the requests that are decoding, so inter-token latency drops by about half.
-- **Without the KV router, Dynamo and vLLM perform the same:** the gain comes from the routing, not the serving layer.
+- **Without the KV router, Dynamo and vLLM perform the same:** the gain comes from the routing, not the serving layer. Dynamo round robin is the control that shows this; the disaggregated settings below are deployment examples and are not part of these results.
 
 ## What is in this folder
 ```
@@ -30,20 +30,18 @@ cluster/        scripts: create-cluster.sh, nodegroup.sh, cpu-nodegroup.sh, efs.
   efa-nccl/     NCCL all-reduce test across the GPU nodes to verify EFA
 manifests/      model-cache-pvcs.yaml, model-download.yaml, dynamo-platform-values.yaml
   dynamo/       DynamoGraphDeployments: agg.yaml, agg-kv.yaml, disagg.yaml, disagg-3p1d.yaml
-  vllm/         plain vLLM: workers.yaml + router-rr.yaml / router-cache.yaml, disagg.yaml
-load-test/      long-prefix.yaml (AIPerf config), aiperf-runner.yaml, results-pvc.yaml, runner-shell.sh, summary.py
+  vllm/         plain vLLM: workers.yaml + router-rr.yaml (round robin)
+load-test/      long-prefix.yaml (AIPerf config), aiperf-runner.yaml, results-pvc.yaml, runner-shell.sh
 results/        AIPerf aggregates behind the table above
 figures/        the chart above
 ```
 
 ## Settings
-Every setting uses all 8 GPUs: deploy one at a time. The label is what `load-test/runner-shell.sh` detects and names the results folder after. The results above use the first, fourth and fifth rows.
+Every setting uses all 8 GPUs: deploy one at a time. The label is what `load-test/runner-shell.sh` detects and names the results folder after. The results above use the first three rows; the two disaggregated settings are deployment examples (they need the EFA check in step 3).
 
 | Label | Setting | Files |
 |---|---|---|
 | `qwen3-235b-vllm-4x-rr` | vLLM: 4 workers behind the [vLLM Router](https://github.com/vllm-project/router), round robin | `manifests/vllm/workers.yaml` + `manifests/vllm/router-rr.yaml` |
-| `qwen3-235b-vllm-4x-cache` | vLLM: 4 workers, vLLM Router cache-aware policy | `manifests/vllm/workers.yaml` + `manifests/vllm/router-cache.yaml` |
-| `qwen3-235b-vllm-2p2d-rr` | vLLM: 2 prefill + 2 decode workers, KV moved over EFA with NIXL | `manifests/vllm/disagg.yaml` |
 | `qwen3-235b-agg-4x-rr` | Dynamo: 4 workers, round robin | `manifests/dynamo/agg.yaml` |
 | `qwen3-235b-agg-4x-kv` | Dynamo: 4 workers, KV router | `manifests/dynamo/agg-kv.yaml` |
 | `qwen3-235b-disagg-2p2d-kv` | Dynamo: 2 prefill + 2 decode workers, KV moved over EFA with GPUDirect RDMA | `manifests/dynamo/disagg.yaml` |
@@ -52,7 +50,7 @@ Every setting uses all 8 GPUs: deploy one at a time. The label is what `load-tes
 The vLLM workers use the same image, engine flags, resources and weights as the Dynamo workers, so only the serving layer differs. A request-level router sits in front of both (Dynamo's frontend, the vLLM Router); a plain Kubernetes Service would balance TCP connections, not requests.
 
 ## Prerequisites
-- Tools: AWS CLI v2, `eksctl`, `kubectl`, `helm`, `jq`, and `python3` (3.10+) for the results scripts.
+- Tools: AWS CLI v2, `eksctl`, `kubectl`, `helm`, and `jq`.
 - AWS credentials that can create EKS, EC2, IAM, EFS and CloudFormation resources.
 - EC2 On-Demand quota for the G and VT instance family of at least 192 vCPUs (2 x `g7e.24xlarge`) in the target region.
 - Outbound internet from the cluster: images from `nvcr.io` and `public.ecr.aws`, weights from Hugging Face, the vLLM Router and AIPerf from PyPI.
@@ -94,8 +92,8 @@ kubectl get nodes -l workload=inference-gpu -o custom-columns='NAME:.metadata.na
 ```
 The AMI ships the driver and container toolkit, so the GPU Operator installs neither; repeat both `--set` flags on any `helm upgrade`. Expect `GPU: 4` and `EFA: 2` on each GPU node. `efs.sh` creates the EFS file system, its mount targets, the EFS CSI driver (Pod Identity) and the `efs-sc` StorageClass that holds the shared model weights.
 
-## 3. Verify EFA with an NCCL test (~10 min)
-Runs an NCCL all-reduce across the two GPU nodes with the [MPI Operator](https://github.com/kubeflow/mpi-operator), to check that traffic between nodes uses EFA and not TCP. `run.sh` reads the GPU count, EFA devices and hugepages from the GPU nodes and fills in `nccl-tests.yaml`.
+## 3. Verify EFA with an NCCL test (~10 min, only for the disaggregated settings)
+The aggregated settings keep each worker inside one node and never use EFA, so skip this step (and the EFA device plugin in step 2) if you only deploy those. The disaggregated settings move KV cache between nodes over EFA, so check it first. This runs an NCCL all-reduce across the two GPU nodes with the [MPI Operator](https://github.com/kubeflow/mpi-operator), to check that traffic between nodes uses EFA and not TCP. `run.sh` reads the GPU count, EFA devices and hugepages from the GPU nodes and fills in `nccl-tests.yaml`.
 ```
 kubectl apply --server-side -f https://raw.githubusercontent.com/kubeflow/mpi-operator/v0.8.2/deploy/v2beta1/mpi-operator.yaml
 kubectl -n mpi-operator rollout status deploy/mpi-operator
@@ -179,12 +177,20 @@ When every setting has run, copy the aggregates out (this overwrites the files i
 ```
 kubectl exec -n $NS aiperf-runner -- bash -c 'cd /results && find . -path "*/long-prefix/aggregate/*" -name profile_export_aiperf_aggregate.json | tar czf /tmp/agg.tgz -T -'
 kubectl cp -n $NS aiperf-runner:/tmp/agg.tgz ./agg.tgz && tar xzf agg.tgz -C results && rm agg.tgz
-python3 load-test/summary.py long-prefix qwen3-235b-vllm-4x-rr qwen3-235b-agg-4x-rr qwen3-235b-agg-4x-kv
+for d in results/*/long-prefix/aggregate; do
+  jq -r --arg s "$(basename $(dirname $(dirname $d)))" '.metrics | [$s, (.request_throughput_avg.mean*100|round/100), (.time_to_first_token_p50.mean|round), (.inter_token_latency_avg.mean*10|round/10)] | @tsv' $d/profile_export_aiperf_aggregate.json
+done        # setting, req/s, TTFT p50 (ms), ITL avg (ms)
 ```
-Each cell is the mean of the 3 runs; the change vs the first setting is shown only where the 95% confidence intervals do not overlap.
+Each aggregate holds, per metric, the mean, standard deviation and 95% confidence interval (`ci_low`, `ci_high`) over the 3 runs. Two settings differ for real only if their intervals do not overlap.
+
+### Run your own test
+- **Another workload:** copy `load-test/long-prefix.yaml`, change the dataset (`isl`, `osl`, prefix `poolSize` and `length`) or the `concurrency`, load it with `kubectl create configmap aiperf-configs -n $NS --from-file=<your file> --dry-run=client -o yaml | kubectl apply -f -`, and run `aiperf profile --config /configs/<your file>` in the runner shell. Keep `artifacts.dir` ending in `${LABEL}/<name>` so each setting gets its own folder.
+- **Your own model:** replace the model name, the weights download (`model-download.yaml`) and the engine flags and GPU counts in the manifests; keep the vLLM and Dynamo workers identical so only the serving layer differs.
+- **Another endpoint:** `./load-test/runner-shell.sh --url URL --label NAME`.
+- **Other tools:** any OpenAI-compatible load generator works against the same URL.
 
 ## Model and tuning notes
-- **KV router tuning:** the router scores each worker by uncached prompt blocks x prefill load scale + active decode blocks. With the default scale of 1, an 8k-token cache hit can lose to a small difference in decode load, so the router often picks an uncached worker. `agg-kv.yaml` sets `--router-prefill-load-scale 10`, which made cache hits win: 9.08 req/s, against 5.21 at the default. Dynamo 1.7 replaces this flag with `prefill_load_scale` in `--router-policy-config`.
+- **KV router tuning:** the router scores each worker by uncached prompt blocks x prefill load scale + active decode blocks. With the default scale of 1, an 8k-token cache hit can lose to a small difference in decode load, so the router often picks an uncached worker. `agg-kv.yaml` sets `--router-prefill-load-scale 10`, which made cache hits win (9.08 req/s here; in an earlier run with the default scale, about 5.2).
 - **KV events:** the Dynamo workers publish KV cache events (`--kv-events-config`). Without them the router sees no cached blocks and routes on load alone.
 - **NVFP4 on RTX PRO 6000:** vLLM selects FlashInfer CUTLASS kernels for the NVFP4 linear and MoE layers and FlashInfer attention; no extra flags are needed. The checkpoint sets an FP8 KV cache.
 - **Memory per worker (TP=2):** ~62.6 GiB of weights per GPU and ~20.9 GiB of KV cache per GPU, which vLLM reports as ~466k tokens per worker.

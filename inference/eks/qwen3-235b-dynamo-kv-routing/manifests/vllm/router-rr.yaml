@@ -3,7 +3,7 @@
 # vLLM Router in front of the workers.yaml workers, policy round_robin: every request goes to the next worker in turn.
 # Equivalent of Dynamo's default frontend routing (../dynamo/agg.yaml) but with a real request-level router.
 # The workers are NOT redeployed: apply this on top of workers.yaml and send traffic to the router Service instead of the
-# worker Service. To switch policy, apply router-cache.yaml (same resource names; the router restarts).
+# worker Service.
 #
 # Router: https://github.com/vllm-project/router (PyPI: vllm-router). It finds workers by watching pods with the labels below.
 # Deploy (from this sample's folder):  kubectl apply -n $NS -f manifests/vllm/router-rr.yaml
