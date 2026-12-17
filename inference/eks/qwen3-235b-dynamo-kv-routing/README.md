@@ -27,6 +27,7 @@ The prefixes total ~1.05M tokens: more than one worker's KV cache (~466k tokens)
 ## What is in this folder
 ```
 cluster/        scripts: create-cluster.sh, nodegroup.sh, cpu-nodegroup.sh, efs.sh, teardown.sh
+  efa-nccl/     NCCL all-reduce test across the GPU nodes to verify EFA
 manifests/      model-cache-pvcs.yaml, model-download.yaml, dynamo-platform-values.yaml
   dynamo/       DynamoGraphDeployments: agg.yaml, agg-kv.yaml, disagg.yaml, disagg-3p1d.yaml
   vllm/         plain vLLM: workers.yaml + router-rr.yaml / router-cache.yaml, disagg.yaml
@@ -93,7 +94,27 @@ kubectl get nodes -l workload=inference-gpu -o custom-columns='NAME:.metadata.na
 ```
 The AMI ships the driver and container toolkit, so the GPU Operator installs neither; repeat both `--set` flags on any `helm upgrade`. Expect `GPU: 4` and `EFA: 2` on each GPU node. `efs.sh` creates the EFS file system, its mount targets, the EFS CSI driver (Pod Identity) and the `efs-sc` StorageClass that holds the shared model weights.
 
-## 3. Download the weights and install the Dynamo platform (~30 min)
+## 3. Verify EFA with an NCCL test (~10 min)
+Runs an NCCL all-reduce across the two GPU nodes with the [MPI Operator](https://github.com/kubeflow/mpi-operator), to check that traffic between nodes uses EFA and not TCP. `run.sh` reads the GPU count, EFA devices and hugepages from the GPU nodes and fills in `nccl-tests.yaml`.
+```
+kubectl apply --server-side -f https://raw.githubusercontent.com/kubeflow/mpi-operator/v0.8.2/deploy/v2beta1/mpi-operator.yaml
+kubectl -n mpi-operator rollout status deploy/mpi-operator
+GPUS_PER_NODE=1 EFA_PER_NODE=1 ./cluster/efa-nccl/run.sh                  # network only: one rank per node, one EFA device
+kubectl logs -f -l training.kubeflow.org/job-role=launcher --tail=-1
+kubectl delete mpijob nccl-tests
+./cluster/efa-nccl/run.sh                                                 # full node: all 4 GPUs and 2 EFA devices per node
+kubectl logs -f -l training.kubeflow.org/job-role=launcher --tail=-1
+kubectl delete mpijob nccl-tests
+```
+Check the launcher logs:
+- `NET/OFI Selected provider is efa` on every rank, and no `NET/Socket` (that would mean a fallback to TCP).
+- Channel lines ending in `via NET/Libfabric/<n>/GDRDMA`: GPUDirect RDMA, which the disaggregated settings use to move KV cache.
+- `Out of bounds values : 0 OK`.
+- In the network-only run, bus bandwidth for large messages (512 MB and up) close to one EFA device's line rate: the instance's network bandwidth divided by its number of EFA devices.
+
+`GIN only supports RDMA transport` and `Failed to initialize GDRCopy` are harmless warnings. If a full-node run is well below the network-only run, the limit is the GPU links inside a node, not EFA.
+
+## 4. Download the weights and install the Dynamo platform (~30 min)
 ```
 kubectl create namespace $NS
 kubectl apply -n $NS -f manifests/model-cache-pvcs.yaml
@@ -108,7 +129,7 @@ kubectl get pods -n $NS -o wide       # operator Running on the CPU node
 ```
 The plain vLLM settings need no install.
 
-## 4. Deploy a setting
+## 5. Deploy a setting
 Dynamo, for example the KV router:
 ```
 kubectl apply -n $NS -f manifests/dynamo/agg-kv.yaml
@@ -131,7 +152,7 @@ To switch settings, delete the current one first (`kubectl delete -n $NS -f <fil
 
 For the disaggregated settings, confirm that KV moves over EFA: a prefill worker's log should contain `Backend LIBFABRIC was instantiated`. A wrong backend does not fail; it falls back to TCP and time to first token rises to many seconds.
 
-## 5. Run the load test
+## 6. Run the load test and compare the settings
 A separate CPU node runs the load generator, so it never competes with the frontend or the router:
 ```
 REGION=$REGION NG=loadgen ITYPE=c6i.2xlarge WORKLOAD=loadgen ./cluster/cpu-nodegroup.sh
@@ -150,12 +171,11 @@ Inside the pod (10–25 min per setting: 3 runs of 1,000 requests, each after a 
 aiperf profile --config /configs/long-prefix.yaml
 exit
 ```
-Results land in `/results/$LABEL/long-prefix/` on the shared volume. Repeat steps 4 and 5 for each setting you want to compare, keeping the runner pod.
+Results land in `/results/$LABEL/long-prefix/` on the shared volume. For each other setting you want to compare, deploy it (step 5), then open the runner shell and run AIPerf again; the runner pod stays.
 
 `poolSize` in `long-prefix.yaml` is sized for this hardware. For other GPUs or worker counts, set it so the prefixes together exceed one worker's KV cache but fit in all workers' caches together (vLLM logs `GPU KV cache size: N tokens` at startup).
 
-## 6. Compare the settings
-Copy the aggregates out (this overwrites the files in `results/` for the labels you ran) and print the table:
+When every setting has run, copy the aggregates out (this overwrites the files in `results/` for the labels you ran) and print the table:
 ```
 kubectl exec -n $NS aiperf-runner -- bash -c 'cd /results && find . -path "*/long-prefix/aggregate/*" -name profile_export_aiperf_aggregate.json | tar czf /tmp/agg.tgz -T -'
 kubectl cp -n $NS aiperf-runner:/tmp/agg.tgz ./agg.tgz && tar xzf agg.tgz -C results && rm agg.tgz
