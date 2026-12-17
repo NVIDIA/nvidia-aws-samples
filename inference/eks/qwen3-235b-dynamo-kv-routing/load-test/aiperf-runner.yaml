@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Long-lived Pod you shell into to run AIPerf by hand (kubectl exec -it aiperf-runner -- bash).
+# It only prepares the tools: AIPerf (pinned), tmux, jq, curl. It starts no load test itself.
+#   /configs  the AIPerf configs (ConfigMap `aiperf-configs`, created from long-prefix.yaml)
+#   /results  shared EFS volume (PVC `load-test-results`): results survive deleting this Pod
+# It runs on a node labeled workload=loadgen so the load generator does not compete with the workloads being measured.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: aiperf-runner
+  labels:
+    app: aiperf-runner
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    workload: loadgen
+  containers:
+    - name: aiperf
+      image: public.ecr.aws/docker/library/python:3.11      # AIPerf needs Python 3.11-3.13
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          apt-get update -qq && apt-get install -y -qq tmux jq curl >/dev/null
+          pip install --no-cache-dir -q "aiperf==0.13.0"
+          touch /tmp/ready
+          exec sleep infinity
+      readinessProbe:                      # Ready once the tools are installed
+        exec: {command: [test, -f, /tmp/ready]}
+        periodSeconds: 5
+        failureThreshold: 120
+      workingDir: /work
+      resources:
+        requests: {cpu: "4", memory: 8Gi}
+        limits: {memory: 12Gi}
+      volumeMounts:
+        - {name: configs, mountPath: /configs, readOnly: true}
+        - {name: results, mountPath: /results}
+        - {name: work, mountPath: /work}
+  volumes:
+    - name: configs
+      configMap: {name: aiperf-configs}
+    - name: results
+      persistentVolumeClaim: {claimName: load-test-results}
+    - name: work
+      emptyDir: {}

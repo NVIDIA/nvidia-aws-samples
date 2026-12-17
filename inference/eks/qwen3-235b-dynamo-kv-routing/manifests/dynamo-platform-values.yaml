@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Helm values for dynamo-platform: keep the operator on the CPU system node (label workload=system),
+# so it never lands on the GPU nodes or the load-generator node.
+dynamo-operator:
+  controllerManager:
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+          - matchExpressions:
+            - {key: workload, operator: In, values: [system]}

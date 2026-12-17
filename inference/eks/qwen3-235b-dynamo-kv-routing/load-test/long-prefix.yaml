@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# yaml-language-server: $schema=https://github.com/ai-dynamo/aiperf/blob/main/src/aiperf/config/schema/aiperf-config.schema.json
+# KV-aware routing load test: many requests reuse a few long prefixes (the pattern of coding assistants, RAG and agents;
+# synthetic and single-turn here). Each request = one shared prefix chosen at random + a unique question.
+# Question answered: how much does routing to the worker that already caches the prefix save over routing that ignores the cache?
+# The prefixes together must NOT fit in one worker's KV cache but must fit in all workers' caches together.
+# Round robin sends every prefix to every worker: each worker evicts prefixes it needs again and recomputes them.
+# A KV-aware router keeps each prefix on one worker, so the workers' caches add up and each prefix is computed once.
+#
+# Sizing (adjust poolSize to your setting): working set = poolSize x length = 128 x 8192 = ~1.05M tokens.
+# Pick it between one worker's KV cache and the sum over workers (vLLM logs "GPU KV cache size: N tokens" at startup).
+# Example: Qwen3-235B-A22B NVFP4, 4 workers at TP=2 on RTX PRO 6000: ~466k tokens per worker, ~1.86M total.
+#
+# Required env (set by runner-shell.sh, see the README):  MODEL_NAME  INFERENCE_URL  LABEL      Optional: RESULTS_DIR
+schemaVersion: "2.0"
+randomSeed: 42
+
+multiRun:
+  numRuns: 3
+  cooldownSeconds: 15.0
+  confidenceLevel: 0.95
+  setConsistentSeed: true
+
+benchmark:
+  runtime:
+    ui: simple                               # "dashboard" (the default) is rejected in sweep/multi-run mode
+  model: ${MODEL_NAME}
+  endpoint:
+    url: ${INFERENCE_URL}
+    type: chat
+    streaming: true
+    timeout: 600.0
+    waitForModelTimeout: 900
+
+  dataset:
+    type: synthetic
+    entries: 2000
+    prompts:
+      isl: {mean: 256, stddev: 30}            # unique part of each request
+      osl: {mean: 128, stddev: 20}
+    prefixPrompts:
+      poolSize: 128                           # 128 distinct prefixes
+      length: 8192                            # tokens per prefix
+
+  phases:
+    - name: warmup                            # visits each prefix ~3 times, so every cache is in steady state
+      type: concurrency
+      requests: 400
+      concurrency: 32
+      excludeFromResults: true
+    - name: profiling
+      type: concurrency
+      requests: 1000
+      concurrency: 32
+
+  artifacts:
+    dir: ${RESULTS_DIR:./artifacts}/${LABEL}/long-prefix
+    summary: [json]
+    records: [jsonl]

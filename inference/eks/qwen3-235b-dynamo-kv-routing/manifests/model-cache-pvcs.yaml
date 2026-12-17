@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Shared ReadWriteMany storage on EFS (StorageClass `efs-sc`, created by cluster/efs.sh).
+# Shared by every setting (Dynamo and vLLM): one Hugging Face cache holds the model weights.
+# Apply into the Dynamo namespace:  kubectl apply -n dynamo-system -f manifests/model-cache-pvcs.yaml
+# EFS is elastic: `storage` is required by Kubernetes but does not limit actual capacity.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-cache          # HF model weights; mounted by the download Job and every worker
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: compilation-cache    # vLLM compile/torch.compile cache shared by workers
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 10Gi

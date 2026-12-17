@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Shared volume holding load-test results for every setting/config: /results/<label>/<config>/...
+# RWX on EFS, mounted by the aiperf-runner Pod; results survive deleting the Pod.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: load-test-results
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 20Gi

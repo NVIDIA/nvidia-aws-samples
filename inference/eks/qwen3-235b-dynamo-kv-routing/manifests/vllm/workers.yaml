@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Plain vLLM workers for the router setups: 4 identical workers, each on 2 GPUs (TP=2) doing prefill + decode; 8 GPUs in total.
+# Send traffic through a router: apply router-rr.yaml on top of this file. The Service at the
+# end is only for direct access to the workers (debugging); load tests go through the router.
+#
+# Parity with the Dynamo aggregated graph (../dynamo/agg.yaml): same image (vllm-runtime:1.6.2 => same vLLM build), model and
+# weights (HF cache on EFS, offline), engine flags (--tensor-parallel-size 2 only), resources and volumes.
+#
+# Prereqs: the model-cache PVC and the weights (manifests/model-cache-pvcs.yaml, manifests/model-download.yaml; see the README).
+# Deploy (from this sample's folder):  kubectl apply -n $NS -f manifests/vllm/workers.yaml        Uses every GPU: delete other settings first.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-qwen3-235b
+  labels: {app: vllm-qwen3-235b}
+spec:
+  strategy: {type: Recreate}                       # workers use every GPU: a rolling update would leave the new pods Pending
+  replicas: 4                              # 2 GPUs per replica (TP=2); keep equal to the Dynamo graph for a fair comparison
+  selector:
+    matchLabels: {app: vllm-qwen3-235b}
+  template:
+    metadata:
+      labels: {app: vllm-qwen3-235b, role: agg}      # the router files select workers by these labels
+    spec:
+      securityContext: {fsGroup: 1000}               # EFS volumes writable by the image user (as the Dynamo operator sets)
+      nodeSelector: {workload: inference-gpu}
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: vllm
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2   # same image as the Dynamo graphs; non-EFA: nothing is transferred
+          workingDir: /workspace
+          command: ["/bin/bash", "-c"]
+          args: ["exec python3 -m vllm.entrypoints.openai.api_server --model nvidia/Qwen3-235B-A22B-NVFP4 --tensor-parallel-size 2 --host 0.0.0.0 --port 8000"]
+          env:
+            - {name: HF_HOME, value: /home/dynamo/.cache/huggingface}
+            - {name: HF_HUB_OFFLINE, value: "1"}           # weights are pre-downloaded to EFS; never hit the network
+          ports: [{name: http, containerPort: 8000}]
+          resources:
+            requests: {nvidia.com/gpu: "2", memory: 96Gi, cpu: "16"}
+            limits:   {nvidia.com/gpu: "2", memory: 96Gi}
+          startupProbe:                                    # first start: model load + torch compile
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 180                         # up to 30 min: ~6 min weight load from EFS + compile
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+          volumeMounts:
+            - {name: model-cache, mountPath: /home/dynamo/.cache/huggingface}
+            - {name: vllm-cache, mountPath: /home/dynamo/.cache/vllm}   # torch.compile cache: local, not the shared EFS PVC
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim: {claimName: model-cache}
+        - name: vllm-cache               # several workers compiling at once into one EFS directory fail with "Stale file handle"
+          emptyDir: {}
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 16Gi}   # NCCL between the 2 GPUs of a worker
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-qwen3-235b                    # direct access to the workers (debugging): http://vllm-qwen3-235b.<namespace>.svc:8000
+spec:
+  selector: {app: vllm-qwen3-235b}
+  ports: [{name: http, port: 8000, targetPort: http}]

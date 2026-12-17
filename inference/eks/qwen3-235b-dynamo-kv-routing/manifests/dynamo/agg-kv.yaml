@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Aggregated serving of nvidia/Qwen3-235B-A22B-NVFP4: each vLLM worker does prefill + decode on 2 GPUs (TP=2).
+# 4 workers x 2 GPUs = 8 GPUs: fills 2 nodes with 4 GPUs each (2 workers per node).
+# KV-cache-aware routing: the frontend runs --router-mode kv and the workers publish KV cache events (--kv-events-config,
+# off by default; without it the router sees no cached blocks and routes on load alone). The router also weights cache
+# hits up (--router-prefill-load-scale, see the frontend args). Otherwise identical to agg.yaml.
+# Weights are ~134 GB in NVFP4, so 2 x 96 GB GPUs hold them with room for KV cache.
+#
+# Prereqs: platform installed, model-cache PVC bound, model-download Job completed (see the README).
+# Deploy (from this sample's folder):  kubectl apply -n $NS -f manifests/dynamo/agg-kv.yaml     Uses every GPU: delete it before another graph.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: qwen3-235b-agg-kv
+spec:
+  env:                                  # prepended to every component
+    - name: HF_HOME
+      value: /home/dynamo/.cache/huggingface
+    - name: HF_HUB_OFFLINE              # weights are pre-downloaded to EFS; never hit the network
+      value: "1"
+  components:
+    - name: Frontend
+      type: frontend
+      replicas: 1
+      podTemplate:
+        spec:
+          nodeSelector:
+            workload: system             # no GPU needed: CPU node
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.6.2
+              workingDir: /workspace
+              command: ["/bin/bash", "-c"]
+              # KV-cache-aware routing. Worker cost = prefill load (prompt blocks not already cached there) x prefill-load-scale
+              # + decode load (active KV blocks). At the default scale of 1, an 8k-token cache hit saves ~512 blocks, less than the
+              # decode-load gap between busy workers, so the router often picks an uncached worker. Scale 10 makes cache hits win.
+              # On long-prefix this raised throughput from about 5.2 to 9.1 req/s.
+              args: ["exec python3 -m dynamo.frontend --router-mode kv --router-prefill-load-scale 10"]
+              resources:
+                requests: {cpu: "2", memory: 4Gi}
+                limits: {cpu: "4", memory: 8Gi}
+              volumeMounts:
+                - {name: model-cache, mountPath: /home/dynamo/.cache/huggingface}
+          volumes:
+            - name: model-cache
+              persistentVolumeClaim: {claimName: model-cache}
+
+    - name: worker
+      type: worker
+      replicas: 4                        # 2 GPUs per replica (TP=2); 4 replicas = 8 GPUs
+      podTemplate:
+        spec:
+          nodeSelector:
+            workload: inference-gpu
+          tolerations:
+            - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.2
+              workingDir: /workspace
+              command: ["/bin/bash", "-c"]
+              args:
+                - >-
+                  exec python3 -m dynamo.vllm --model nvidia/Qwen3-235B-A22B-NVFP4 --tensor-parallel-size 2
+                  --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:20080"}'
+              resources:
+                requests: {nvidia.com/gpu: "2", memory: 96Gi, cpu: "16"}
+                limits:   {nvidia.com/gpu: "2", memory: 96Gi}
+              volumeMounts:
+                - {name: model-cache, mountPath: /home/dynamo/.cache/huggingface}
+                - {name: shm, mountPath: /dev/shm}                 # NCCL between the 2 GPUs of a worker uses shared memory
+                - {name: vllm-cache, mountPath: /home/dynamo/.cache/vllm}  # torch.compile cache: local, not the shared EFS PVC
+          volumes:
+            - name: model-cache
+              persistentVolumeClaim: {claimName: model-cache}
+            - name: shm
+              emptyDir: {medium: Memory, sizeLimit: 16Gi}
+            - name: vllm-cache           # several workers compiling at once into one EFS directory fail with "Stale file handle"
+              emptyDir: {}
