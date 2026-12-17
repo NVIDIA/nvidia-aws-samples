@@ -4,8 +4,8 @@
 # Shared EKS control plane + VPC for the Dynamo and vLLM inference workloads, in any region.
 # GPU nodes are created separately by nodegroup.sh because eksctl does not recognize g7e instances
 # and would pick a non-NVIDIA AMI; CPU nodes by cpu-nodegroup.sh.
-# Usage: REGION=<region> [CLUSTER=inference-eks] [AZ=<az with GPU capacity>] [AZS="<az> <az> <az>"] [K8S_VERSION=1.35] ./create-cluster.sh
-#   AZS defaults to the first 3 available AZs of the region; AZ (the GPU AZ from probe-capacity.sh) is added if missing.
+# Usage: REGION=<region> [CLUSTER=inference-eks] [AZ=<az for the GPU nodes>] [AZS="<az> <az> <az>"] [K8S_VERSION=1.35] ./create-cluster.sh
+#   AZS defaults to the first 3 available AZs of the region; AZ (the GPU nodes' AZ) is added if missing.
 #   DRY_RUN=true prints the generated eksctl config without creating anything.
 set -euo pipefail
 R=${REGION:?set REGION, e.g. export REGION=us-east-1}; CLUSTER=${CLUSTER:-inference-eks}; VER=${K8S_VERSION:-1.35}

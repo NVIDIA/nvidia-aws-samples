@@ -3,13 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Create a GPU managed node group on the EKS-optimized NVIDIA AMI (AL2023), with an EFA interface.
 # Usage (env vars): REGION and AZ are required; the rest are optional.
-#   REGION=<region> AZ=<az, from probe-capacity.sh> [COUNT=2] [ITYPE=g7e.24xlarge] [NG=gpu-<az suffix>] [PLACEMENT=true] [EFA=true] ./nodegroup.sh
+#   REGION=<region> AZ=<az for the GPU nodes> [COUNT=2] [ITYPE=g7e.24xlarge] [NG=gpu-<az suffix>] [PLACEMENT=true] [EFA=true] ./nodegroup.sh
 # PLACEMENT=true puts nodes in a cluster placement group (same AZ only) for best EFA performance.
 # Note: only g7e.8xlarge and larger support EFA; for 2xlarge/4xlarge set EFA=false.
 # With EFA=true, one EFA interface is attached per network card the instance type supports (1 on g7e.8xlarge, 4 on g7e.48xlarge).
 set -euo pipefail
 R=${REGION:?set REGION, e.g. export REGION=eu-west-2}; CLUSTER=${CLUSTER:-inference-eks}
-AZ=${AZ:?set AZ to an AZ with capacity, e.g. AZ=eu-west-2c (see probe-capacity.sh)}; NG=${NG:-gpu-${AZ##*-}}; COUNT=${COUNT:-2}
+AZ=${AZ:?set AZ to the Availability Zone for the GPU nodes, e.g. AZ=us-east-1a}; NG=${NG:-gpu-${AZ##*-}}; COUNT=${COUNT:-2}
 ITYPE=${ITYPE:-g7e.24xlarge}; PLACEMENT=${PLACEMENT:-true}; EFA=${EFA:-true}; DISK=${DISK:-500}
 ROLE=$CLUSTER-gpu-node-role; PG=$CLUSTER-pg; SGN=$CLUSTER-efa-sg; LT=$CLUSTER-$NG-lt
 TMP=$(mktemp -d)

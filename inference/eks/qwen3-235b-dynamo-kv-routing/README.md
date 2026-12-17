@@ -26,11 +26,11 @@ The prefixes total ~1.05M tokens: more than one worker's KV cache (~466k tokens)
 
 ## What is in this folder
 ```
-cluster/        scripts: probe-capacity.sh, create-cluster.sh, nodegroup.sh, cpu-nodegroup.sh, efs.sh, teardown.sh
+cluster/        scripts: create-cluster.sh, nodegroup.sh, cpu-nodegroup.sh, efs.sh, teardown.sh
 manifests/      model-cache-pvcs.yaml, model-download.yaml, dynamo-platform-values.yaml
   dynamo/       DynamoGraphDeployments: agg.yaml, agg-kv.yaml, disagg.yaml, disagg-3p1d.yaml
   vllm/         plain vLLM: workers.yaml + router-rr.yaml / router-cache.yaml, disagg.yaml
-load-test/      long-prefix.yaml (AIPerf config), aiperf-runner.yaml, results-pvc.yaml, runner-shell.sh, summary.py, make_figures.py
+load-test/      long-prefix.yaml (AIPerf config), aiperf-runner.yaml, results-pvc.yaml, runner-shell.sh, summary.py
 results/        AIPerf aggregates behind the table above
 figures/        the chart above
 ```
@@ -63,11 +63,10 @@ export CLUSTER=inference-eks         # every script reads CLUSTER (default infer
 export NS=dynamo-system
 ```
 
-## 1. Find capacity and create the cluster (~30 min)
-`g7e` capacity is scarce and changes hourly. Check which Availability Zone can launch 2 nodes at once (the script launches the instances, then terminates them):
+## 1. Create the cluster (~30 min)
+Pick the Availability Zone for the GPU nodes (one that offers `g7e.24xlarge`; both nodes go in the same zone for EFA):
 ```
-REGION=$REGION ITYPE=g7e.24xlarge COUNT=2 ./cluster/probe-capacity.sh
-export AZ=<az that printed OK x2>
+export AZ=us-east-1a
 ```
 Create the control plane and VPC, the GPU node group (EKS NVIDIA AL2023 AMI, one EFA interface per network card, cluster placement group) and a CPU node group for system pods:
 ```
@@ -78,7 +77,7 @@ REGION=$REGION ./cluster/cpu-nodegroup.sh
 aws eks wait nodegroup-active --region $REGION --cluster-name $CLUSTER --nodegroup-name cpu-system
 kubectl get nodes -L workload,node.kubernetes.io/instance-type,topology.kubernetes.io/zone
 ```
-GPU nodes are labeled `workload=inference-gpu` and tainted `nvidia.com/gpu=true:NoSchedule`; the CPU node is labeled `workload=system`. The GPU node group is created with the AWS CLI because `eksctl` does not pick the NVIDIA AMI for `g7e`. If capacity exists only outside a placement group, add `PLACEMENT=false`. If the node group fails with `InsufficientInstanceCapacity`, delete it, probe again and recreate it.
+GPU nodes are labeled `workload=inference-gpu` and tainted `nvidia.com/gpu=true:NoSchedule`; the CPU node is labeled `workload=system`. The GPU node group is created with the AWS CLI because `eksctl` does not pick the NVIDIA AMI for `g7e`. To create the nodes without a placement group, add `PLACEMENT=false`.
 
 ## 2. GPU Operator, EFA device plugin and EFS (~10 min)
 ```
@@ -162,7 +161,7 @@ kubectl exec -n $NS aiperf-runner -- bash -c 'cd /results && find . -path "*/lon
 kubectl cp -n $NS aiperf-runner:/tmp/agg.tgz ./agg.tgz && tar xzf agg.tgz -C results && rm agg.tgz
 python3 load-test/summary.py long-prefix qwen3-235b-vllm-4x-rr qwen3-235b-agg-4x-rr qwen3-235b-agg-4x-kv
 ```
-Each cell is the mean of the 3 runs; the change vs the first setting is shown only where the 95% confidence intervals do not overlap. To redraw the chart, install matplotlib (in a virtualenv) and run `python3 load-test/make_figures.py`.
+Each cell is the mean of the 3 runs; the change vs the first setting is shown only where the 95% confidence intervals do not overlap.
 
 ## Model and tuning notes
 - **KV router tuning:** the router scores each worker by uncached prompt blocks x prefill load scale + active decode blocks. With the default scale of 1, an 8k-token cache hit can lose to a small difference in decode load, so the router often picks an uncached worker. `agg-kv.yaml` sets `--router-prefill-load-scale 10`, which made cache hits win: 9.08 req/s, against 5.21 at the default. Dynamo 1.7 replaces this flag with `prefill_load_scale` in `--router-policy-config`.
