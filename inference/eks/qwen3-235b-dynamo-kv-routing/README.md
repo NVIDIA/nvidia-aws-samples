@@ -203,4 +203,4 @@ Stop GPU billing between sessions by scaling the GPU node group to 0, or delete 
 aws eks update-nodegroup-config --region $REGION --cluster-name $CLUSTER --nodegroup-name gpu-${AZ##*-} --scaling-config minSize=0,maxSize=2,desiredSize=0
 REGION=$REGION ./cluster/teardown.sh
 ```
-`teardown.sh` deletes the node groups, launch templates, EFA security group, placement group, the EFS file system (including the cached weights), the cluster and the IAM roles it created.
+`teardown.sh` deletes the node groups, launch templates, EFA security group, placement group, the EFS file system (including the cached weights), the cluster and the IAM roles it created. It only touches resources that belong to this cluster (found through its node groups, its VPC and its Pod Identity association, not by name alone), and exits non-zero and lists anything it could not delete or verify. If the cluster is already gone, it skips the IAM roles, EFS and VPC-scoped resources and tells you what to check by hand.
