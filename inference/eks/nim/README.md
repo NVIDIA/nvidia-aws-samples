@@ -116,22 +116,17 @@ helm fetch https://helm.ngc.nvidia.com/nim/charts/nim-llm-1.3.0.tgz --username='
          kubectl apply -f ingress.yaml
 
 # Sample request and response:
-Get the DNS of the Load Balancer created in the previous step:
-```
-ELB_DNS=$(aws elbv2 describe-load-balancers --query "LoadBalancers[*].DNSName" --output text)
-```
+Read the hostname from the Ingress created above in the same namespace.
+The ALB controller can take a few minutes to publish it. If the hostname is
+empty or the readiness check fails, check the Ingress and retry this block.
+If you changed models, check the served ID at `/v1/models` before updating the request.
 
-Check readiness and health of deployd NIM
-
-**STOP: Proceed only after you see a message saying that the service is ready**
-```
-curl http://${ELB_DNS}/v1/health/ready
-```
-
-Send as sample request:
-
-```
-curl -X 'POST' \
+```bash
+ELB_DNS=$(kubectl get ingress nim-llm-alb \
+  -o jsonpath='{.status.loadBalancer.ingress[0].hostname}') &&
+test -n "$ELB_DNS" &&
+curl -fsS "http://${ELB_DNS}/v1/health/ready" &&
+curl -fsS -X 'POST' \
   "http://${ELB_DNS}/v1/chat/completions" \
   -H 'accept: application/json' \
   -H 'Content-Type: application/json' \

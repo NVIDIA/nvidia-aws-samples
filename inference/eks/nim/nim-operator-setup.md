@@ -43,14 +43,17 @@ To install the pre-requisites for the NIM Operator, please follow the steps belo
 
 # Sample request and response:
 
-Get the DNS of the Load Balancer created in the previous step:
-```
-ELB_DNS=$(aws elbv2 describe-load-balancers --query "LoadBalancers[*].{DNSName:DNSName}")
-```
-Send as sample request:
+Read the hostname from the Ingress created above in the same namespace.
+The ALB controller can take a few minutes to publish it. If the hostname is
+empty or the readiness check fails, check the Ingress and retry this block.
+If you changed models, check the served ID at `/v1/models` before updating the request.
 
-```
-curl -X 'POST' \
+```bash
+ELB_DNS=$(kubectl get ingress nim-llm-alb -n nim-service \
+  -o jsonpath='{.status.loadBalancer.ingress[0].hostname}') &&
+test -n "$ELB_DNS" &&
+curl -fsS "http://${ELB_DNS}/v1/health/ready" &&
+curl -fsS -X 'POST' \
   "http://${ELB_DNS}/v1/chat/completions" \
   -H 'accept: application/json' \
   -H 'Content-Type: application/json' \
